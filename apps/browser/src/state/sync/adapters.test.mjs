@@ -5,15 +5,17 @@ const { useBrowser } = await import("../browser/store.ts");
 const { bookmarkRoots } = await import("../bookmarks/bookmarks.ts");
 const { historyOf } = await import("../history/history.ts");
 const model = await import("../browser/model.ts");
-const { Clock, emptyScope, syncScope } = await import("@ardia/sync");
+const { Clock, emptyScope, startRebase, syncScope } = await import("@ardia/sync");
 const adapters = { ...(await import("./adapters.ts")), ...(await import("./historyAdapter.ts")) };
 const { useEditClock } = await import("./editClock.ts");
-const { settingsAdapter, settingsToReapply } = await import("./settingsAdapter.ts");
+const { settingsAdapter, settleSettingsFromSavedSync } = await import("./settingsAdapter.ts");
 const pinnedArea = await import("./pinned.ts");
 const { pinnedOrderAdapter } = await import("./pinnedOrderAdapter.ts");
 const { pinnedRowsAdapter } = await import("./pinnedRowsAdapter.ts");
 const stub = await import("../../test-native/index.ts");
-const { loadSession } = await import("../session/persist.ts");
+const { loadSession, SESSION_VERSION } = await import("../session/persist.ts");
+const { versionedJson } = await import("../../lib/savedDocument.ts");
+const { savedDocumentValue } = await import("../session/documentJson.ts");
 const passwords = await import("../../platform/passwords.ts");
 const history = await import("../../platform/history.ts");
 
@@ -26,10 +28,15 @@ const sealedLogins = (read = stub.readLogins) => ({
       const origin = l.origin.replace(/\/$/, "");
       return /^https?:\/\/[^/\s]+$/.test(origin) ? [{ origin, username: l.username, created: l.created, sealed: fakeSeal(origin, l.username, l.password) }] : [];
     }),
-  save: async (profile, origin, username, sealed, replacing) => {
+  save: async (profile, origin, username, sealed, replaced) => {
     const [o, u, password] = JSON.parse(Buffer.from(sealed, "base64").toString());
     if (o !== origin || u !== username) return false;
-    if (replacing && !(await passwords.deletePassword(profile, origin, username))) return false;
+    if (replaced) {
+      const [ro, ru, expected] = JSON.parse(Buffer.from(replaced, "base64").toString());
+      const current = (await stub.readLogins()).find((l) => l.origin.replace(/\/$/, "") === origin && l.username === username);
+      if (ro !== origin || ru !== username || current?.password !== expected) return false;
+      if (!(await passwords.deletePassword(profile, origin, username))) return false;
+    }
     return passwords.savePassword(profile, origin, username, asSecret("password", password));
   },
 });
@@ -57,8 +64,9 @@ class Folder {
 }
 
 class Device {
-  constructor(id, folder, { legacy = false, settings } = {}) {
+  constructor(id, folder, { legacy = false, settings, sessionBacked = false } = {}) {
     this.id = id;
+    this.sessionBacked = sessionBacked;
     this.folder = folder;
     this.legacy = legacy;
     this.settings = settings;
@@ -70,8 +78,8 @@ class Device {
     stub.passwordStores.set(id, new Map());
     this.passwords = adapters.passwordsAdapter("default", sealedLogins())(true);
   }
-  loadSaved() {
-    this.with(() => (this.scopes.app.unapplied = [...new Set([...this.scopes.app.unapplied, ...settingsToReapply(this.scopes.app.records)])]));
+  loadSaved({ settingsSynced = true } = {}) {
+    this.with(() => settleSettingsFromSavedSync(this.scopes.app, settingsSynced));
   }
   with(fn) {
     useEditClock(this.clock);
@@ -102,8 +110,7 @@ class Device {
       const p = await run(
         profileId === "default" ? "p" : `p:${profileId}`,
         [
-          ...(this.legacy ? [] : [pinnedRowsAdapter(profileId), pinnedOrderAdapter(profileId)]),
-          pinnedArea.pinnedAdapter(profileId),
+          ...[...(this.legacy ? [] : [pinnedRowsAdapter(profileId), pinnedOrderAdapter(profileId)]), pinnedArea.pinnedAdapter(profileId)].map((adapter) => (this.sessionBacked ? { ...adapter, sessionBacked: true } : adapter)),
           adapters.bookmarksAdapter(profileId),
           adapters.historyAdapter(profileId),
           adapters.deviceTabsAdapter(profileId, this.id, () => `${this.id}'s MacBook Pro`),
@@ -161,7 +168,7 @@ test("settings: what a Mac only has by default isn't sent; nulls from another Ma
   const b = new Device("B", folder);
   b.with(() => S().updateSettings({ cmdClickCreatesTabGroup: true, optShiftClickOpensInGroup: true, cleanUpInactiveTabsAfterMinutes: 720 }));
   relaunch(a, OLD_SESSION);
-  assert.equal(a.with(() => S().settings.cmdClickCreatesTabGroup), true, "filled in at launch");
+  assert.equal(a.with(() => S().settings.cmdClickCreatesTabGroup), false, "filled in at launch");
   const extraction = a.with(() => settingsAdapter.extract(() => undefined));
   assert.ok(!extraction.values.has("set:cmdClickCreatesTabGroup") && extraction.ignore("set:cmdClickCreatesTabGroup"), "a default filled in abstains");
   assert.ok(!extraction.values.has("set:cleanUpInactiveTabsAfterHours"), "an old session's Never, its default, never published: no say either");
@@ -174,6 +181,86 @@ test("settings: what a Mac only has by default isn't sent; nulls from another Ma
   });
   b.with(() => settingsAdapter.apply(new Map([["set:cmdClickCreatesTabGroup", { v: false }]]), ["set:cmdClickCreatesTabGroup"]));
   b.with(() => assert.equal(S().settings.cmdClickCreatesTabGroup, false, "an explicit off is taken"));
+});
+
+const GROUPING = "cmdClickCreatesTabGroup";
+const GROUPING_RETIRED = "cmdClickCreatesTabGroup:offByDefault";
+const grouping = (device) => device.with(() => ({ on: S().settings[GROUPING], chosen: S().settingsMeta.chosen.includes(GROUPING), retired: S().settingsMeta.inferred.includes(GROUPING_RETIRED) }));
+const relaunchUnretired = (device, overrides) =>
+  device.with(() => {
+    const { settingsMeta } = S();
+    const unretired = { chosen: settingsMeta.chosen, inferred: settingsMeta.inferred.filter((k) => k !== GROUPING_RETIRED) };
+    stub.docs.set("session.json", JSON.stringify({ version: SESSION_VERSION, profiles: S().profiles, profileOrder: S().profileOrder, settings: { ...S().settings }, settingsMeta: unretired, windows: [], windowOrder: [], tabs: [], groups: [], splits: [], closedTabs: [], closedWindows: [] }));
+    S().hydrate(loadSession(overrides));
+  });
+const relaunchSaved = (device) =>
+  device.with(() => {
+    stub.docs.set("session.json", versionedJson(savedDocumentValue("session.json", S()), SESSION_VERSION));
+    S().hydrate(loadSession());
+  });
+async function syncedGroupingOn() {
+  const folder = new Folder();
+  const a = new Device("A", folder);
+  const b = new Device("B", folder);
+  a.with(() => S().updateSettings({ [GROUPING]: true }));
+  await syncAll([a, b]);
+  assert.deepEqual(grouping(b), { on: true, chosen: false, retired: true }, "B took A's on without choosing it");
+  return { folder, b };
+}
+
+test("settings: with Settings sync on and its key still locked at launch, an unchosen ⌘-click grouping on waits: no flip, no marker", async () => {
+  const { b } = await syncedGroupingOn();
+  relaunchUnretired(b, { retiredDefaultsWaitForSync: true });
+  assert.deepEqual(grouping(b), { on: true, chosen: false, retired: false });
+  relaunchSaved(b);
+  assert.deepEqual(grouping(b), { on: false, chosen: false, retired: true }, "a launch with Settings sync off retires it at once");
+});
+
+test("settings: once sync unlocks, a grouping on its saved record holds stays on and is marked, even with the sync folder out of reach", async () => {
+  const { folder, b } = await syncedGroupingOn();
+  relaunchUnretired(b, { retiredDefaultsWaitForSync: true });
+  folder.transport = () => {
+    throw new Error("the sync folder is out of reach");
+  };
+  b.loadSaved();
+  assert.deepEqual(grouping(b), { on: true, chosen: false, retired: true });
+  assert.equal(b.with(() => settingsAdapter.extract(() => undefined)).values.has(`set:${GROUPING}`), false, "and B doesn't publish it as its own");
+  relaunchSaved(b);
+  assert.deepEqual(grouping(b), { on: true, chosen: false, retired: true }, "the next launch keeps it: the default retires once");
+});
+
+test("settings: once sync unlocks with no say on grouping in its saved record, the waiting on retires to off and is marked", async () => {
+  const c = new Device("C", new Folder());
+  c.with(() => S().updateSettings({ [GROUPING]: true }, { fromSync: true }));
+  relaunchUnretired(c, { retiredDefaultsWaitForSync: true });
+  assert.deepEqual(grouping(c), { on: true, chosen: false, retired: false });
+  c.loadSaved();
+  assert.deepEqual(grouping(c), { on: false, chosen: false, retired: true });
+});
+
+test("settings: with Settings sync turned off, the saved sync record never sets settings: a waiting on retires, and an off stays off", async () => {
+  const { b } = await syncedGroupingOn();
+  relaunchUnretired(b, { retiredDefaultsWaitForSync: true });
+  b.loadSaved({ settingsSynced: false });
+  assert.deepEqual(grouping(b), { on: false, chosen: false, retired: true });
+  b.with(() => S().updateSettings({ [GROUPING]: false }, { fromSync: true }));
+  relaunchUnretired(b, { retiredDefaultsWaitForSync: true });
+  b.loadSaved({ settingsSynced: false });
+  assert.deepEqual(grouping(b), { on: false, chosen: false, retired: true }, "the cached on doesn't override the local off");
+});
+
+test("settings: the saved sync record settles a waiting grouping only with an explicit value the user didn't overrule here", async () => {
+  const { b } = await syncedGroupingOn();
+  b.with(() => S().updateSettings({ [GROUPING]: false }));
+  relaunchUnretired(b, { retiredDefaultsWaitForSync: true });
+  b.loadSaved();
+  assert.deepEqual(grouping(b), { on: false, chosen: true, retired: true }, "an off chosen here wins over the saved record");
+  const c = new Device("C", new Folder());
+  c.with(() => S().updateSettings({ [GROUPING]: true }, { fromSync: true }));
+  relaunchUnretired(c, { retiredDefaultsWaitForSync: true });
+  c.scopes.app.records[`set:${GROUPING}`] = { v: { v: null } };
+  c.loadSaved();
+  assert.deepEqual(grouping(c), { on: false, chosen: false, retired: true }, "a record with no say retires the waiting on");
 });
 
 test("settings: the clean-up time goes out as hours, the key a Mac a version behind reads, and comes back as exact minutes", () => {
@@ -1115,6 +1202,29 @@ test("passwords: saved on one Mac, changed or deleted on another; the newer edit
   for (const d of [a, b]) assert.ok(!JSON.stringify(d.scopes.p).includes("correct horse"), "the sync state holds only sealed passwords");
 });
 
+test("passwords: a synced change names the saved password it replaces, and a new login names none", async () => {
+  const folder = new Folder();
+  const a = new Device("devA", folder);
+  const b = new Device("devB", folder);
+  await a.with(() => passwords.savePassword("", "https://bank.example", "alice", asSecret("password", "one")));
+  await syncAll([a, b]);
+  await a.with(() => passwords.updatePassword("", "https://bank.example", "alice", { password: asSecret("password", "two") }));
+  await a.with(() => passwords.savePassword("", "https://new.example", "alice", asSecret("password", "fresh")));
+  await a.sync();
+  const logins = sealedLogins();
+  const saves = [];
+  b.passwords = adapters.passwordsAdapter("default", { ...logins, save: async (...args) => (saves.push([args[1], args[4]]), logins.save(...args)) })(true);
+  await b.sync();
+  assert.deepEqual(saves.sort(), [
+    ["https://bank.example", fakeSeal("https://bank.example", "alice", "one")],
+    ["https://new.example", ""],
+  ]);
+  assert.deepEqual([...stub.passwordStores.get("devB").values()].map((l) => `${l.url} ${l.password}`).sort(), [
+    "https://bank.example two",
+    "https://new.example fresh",
+  ]);
+});
+
 test("passwords: a login whose read is still out when quitting begins isn't saved, and waits to be applied", async () => {
   const folder = new Folder();
   const a = new Device("devA", folder);
@@ -1397,6 +1507,7 @@ const { pinnedAdapter: shippedPinnedAdapter } = await import("./fixtures/pinned-
 
 class OldMac extends Device {
   async sync() {
+    useEditClock(this.clock);
     stub.current.device = this.id;
     useBrowser.setState(this.browser, true);
     try {
@@ -1522,6 +1633,7 @@ const preInterleave = await import("./fixtures/pinned-v0.2.40.ts");
 
 class PreInterleaveMac extends Device {
   async sync() {
+    useEditClock(this.clock);
     stub.current.device = this.id;
     useBrowser.setState(this.browser, true);
     try {
@@ -2116,6 +2228,7 @@ class NightlyFourMac extends Device {
     };
   }
   async sync() {
+    useEditClock(this.clock);
     stub.current.device = this.id;
     useBrowser.setState(this.browser, true);
     try {
@@ -2370,4 +2483,26 @@ test("an 8,000-deep pinned group chain is applied with work in line with its dep
   assert.equal(chain.length, depth);
   assert.ok(chain.every((x) => x.tabIds.length === 1), "every group in the chain holds the leaf");
   assert.ok(steps < 100 * depth, `${steps} set and list insertions`);
+});
+
+test("a rebase keeps a pinned group moved here and not sent yet, since its order choice is newer than the synced one", async () => {
+  const folder = new Folder();
+  const a = new Device("devA", folder, { sessionBacked: true });
+  const b = new Device("devB", folder, { sessionBacked: true });
+  a.with(() => {
+    const w = S().createWindow({ url: "https://home.example/" });
+    const row = S().newTab(w, { url: "https://row.example/", background: true });
+    S().pinTabs([row], true, true);
+    const member = S().newTab(w, { url: "https://member.example/", background: true });
+    S().groupTabs([member], { pinned: true, name: "Group" });
+  });
+  b.with(() => S().createWindow({ url: "https://b-home.example/" }));
+  await syncAll([a, b]);
+  assert.deepEqual(pinnedAreaOf(b), ["row:row", "Group:member"]);
+  moveGroupAbove(b, "https://row.example/");
+  assert.deepEqual(pinnedAreaOf(b), ["Group:member", "row:row"]);
+  startRebase(b.scopes.p);
+  await syncAll([b, a]);
+  assert.deepEqual(pinnedAreaOf(b), ["Group:member", "row:row"], "the rebase keeps the move made here");
+  assert.deepEqual(pinnedAreaOf(a), ["Group:member", "row:row"], "and it reaches the other Mac");
 });

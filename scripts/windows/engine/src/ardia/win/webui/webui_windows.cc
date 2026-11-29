@@ -138,14 +138,19 @@ void WindowRegistry::Start(Profile* app_profile, base::ListValue urls) {
     Watch() = std::make_unique<ProfileWatch>();
   }
   if (!placement_loaded_) {
-    FileRunner()->PostTaskAndReplyWithResult(
+    if (placement_loading_) {
+      return;
+    }
+    placement_loading_ = true;
+    const bool posted = FileRunner()->PostTaskAndReplyWithResult(
         FROM_HERE, base::BindOnce(&ReadPlacement, SessionDirectory()),
         base::BindOnce(
             [](base::WeakPtr<WindowRegistry> registry,
                std::optional<webui_window::Placement> saved) {
-              if (!registry) {
+              if (!registry || !registry->started_) {
                 return;
               }
+              registry->placement_loading_ = false;
               registry->placement_loaded_ = true;
               if (!registry->saved_placement_) {
                 registry->saved_placement_ = saved;
@@ -153,28 +158,58 @@ void WindowRegistry::Start(Profile* app_profile, base::ListValue urls) {
               registry->Start(registry->app_profile(), base::ListValue());
             },
             weak_factory_.GetWeakPtr()));
-    return;
-  }
-  if (Hosts().empty()) {
-    WindowConfig config;
-    config.window_id = webui_window::kMainWindowId;
-    config.startup = true;
-    config.page_profile = kAppProfileName;
-    if (!Open(app_profile, std::move(config), std::nullopt)) {
-      LOG(ERROR) << "Ardia WebUI shell: the main window did not open";
-      QuitApp();
+    if (posted) {
       return;
     }
-  } else if (ShellHostView* front = FrontHost()) {
-    front->FocusWindow();
+    placement_loading_ = false;
+    placement_loaded_ = true;
+  }
+  const bool bare_relaunch = std::exchange(pending_bare_relaunch_, false);
+  switch (webui_window::NextStartStep(!Hosts().empty(), bare_relaunch,
+                                      !pending_urls_.empty(),
+                                      FindOpenUrlsRecipient() != nullptr)) {
+    case webui_window::StartStep::kOpenMain: {
+      WindowConfig config;
+      config.window_id = webui_window::kMainWindowId;
+      config.startup = true;
+      config.page_profile = kAppProfileName;
+      if (!Open(app_profile, std::move(config), std::nullopt)) {
+        LOG(ERROR) << "Ardia WebUI shell: the main window did not open";
+        QuitApp();
+        return;
+      }
+      break;
+    }
+    case webui_window::StartStep::kFocusFront:
+      if (ShellHostView* front = FrontHost()) {
+        front->FocusWindow();
+      }
+      break;
+    case webui_window::StartStep::kLeaveToLinks:
+      break;
   }
   DeliverOpenUrls();
 }
 
+ShellHostView* WindowRegistry::FindOpenUrlsRecipient() const {
+  for (auto it = activation_order_.rbegin(); it != activation_order_.rend();
+       ++it) {
+    const auto found = hosts_.find(*it);
+    if (found != hosts_.end() && found->second->TakesOpenUrls() &&
+        found->second->OpenUrlsListening()) {
+      return found->second;
+    }
+  }
+  return nullptr;
+}
+
 void WindowRegistry::Stop() {
+  weak_factory_.InvalidateWeakPtrs();
   hidden_private_handovers_.clear();
   browsers_observation_.Reset();
   Watch().reset();
+  placement_loading_ = false;
+  pending_bare_relaunch_ = false;
   started_ = false;
 }
 
@@ -321,13 +356,14 @@ void WindowRegistry::OpenRequested(ShellHostView* requester,
         false, Failure("ERR_WINDOW_LIMIT", "Too many windows are open"));
   }
   const bool utility = webui_window::IsUtility(*kind);
-  const std::string requested_profile =
-      options && options->FindString("profile") ? *options->FindString("profile")
-                                                : std::string();
+  const std::string* requested_profile =
+      options ? options->FindString("profile") : nullptr;
   const std::string profile =
       utility ? std::string(kAppProfileName)
-              : (requested_profile.empty() ? requester->page_profile_id()
-                                           : requested_profile);
+              : (requested_profile
+                     ? std::string(
+                           webui_window::RegularProfileName(*requested_profile))
+                     : requester->page_profile_id());
   const base::DictValue* private_seed =
       options ? options->FindDict("privateWindow") : nullptr;
   const base::DictValue* small_seed =
@@ -375,7 +411,8 @@ void WindowRegistry::OpenRequested(ShellHostView* requester,
                                       weak_factory_.GetWeakPtr(),
                                       requester->GetWeakPtr(),
                                       requester->renderer_generation(),
-                                      std::move(config), frame, std::move(done)));
+                                      std::move(config), frame, std::move(done)),
+              kAppProfileName);
 }
 
 void WindowRegistry::OpenInProfile(base::WeakPtr<ShellHostView> requester,
@@ -452,6 +489,17 @@ ShellHostView* WindowRegistry::HostOf(
     return found == hosts_.end() ? nullptr : found->second.get();
   }
   return nullptr;
+}
+
+bool WindowRegistry::DispatchReservedShortcut(
+    const views::FocusManager* focus,
+    const ui::Accelerator& accelerator) const {
+  for (ShellHostView* host : Hosts()) {
+    if (host->ReservesShortcut(focus, accelerator)) {
+      return host->AcceleratorPressed(accelerator);
+    }
+  }
+  return false;
 }
 
 std::vector<ShellHostView*> WindowRegistry::Hosts() const {
@@ -561,6 +609,9 @@ bool WindowRegistry::PreTranslate(const MSG& msg) {
 }
 
 void WindowRegistry::Relaunched(base::ListValue urls) {
+  if (urls.empty()) {
+    pending_bare_relaunch_ = true;
+  }
   if (!app_profile()) {
     for (base::Value& url : urls) {
       pending_urls_.Append(std::move(url));
@@ -574,16 +625,7 @@ void WindowRegistry::DeliverOpenUrls() {
   if (pending_urls_.empty()) {
     return;
   }
-  ShellHostView* chosen = nullptr;
-  for (auto it = activation_order_.rbegin(); it != activation_order_.rend();
-       ++it) {
-    const auto found = hosts_.find(*it);
-    if (found != hosts_.end() && found->second->TakesOpenUrls() &&
-        found->second->OpenUrlsListening()) {
-      chosen = found->second;
-      break;
-    }
-  }
+  ShellHostView* chosen = FindOpenUrlsRecipient();
   if (!chosen) {
     return;
   }

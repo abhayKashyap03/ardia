@@ -1435,10 +1435,69 @@ internal object FrostSources {
     }
 
     fun frostsOf(source: FrostSourceView): List<FrostView> = frosts().filter { it.source != null && find(it.source) === source }
+
+    fun consumersChanged() {
+        if (!LookTrace.enabled()) return
+        var total = 0
+        for (source in allSources()) {
+            val count = source.stripConsumers
+            total += count
+            LookTrace.counter("ardiaStripConsumers:${source.sourceId ?: "unnamed"}", count.toLong())
+        }
+        LookTrace.counter("ardiaStripConsumers", total.toLong())
+    }
+}
+
+internal object FrostHold {
+    const val REASON = "held solid for a hand-over until its cover hides"
+
+    fun held(fill: Int?, coverShown: Boolean?): Int? = if (fill == null || coverShown == false) null else fill
+
+    fun coverShown(cover: View?): Boolean = cover != null && cover.isAttachedToWindow && cover.visibility == View.VISIBLE
 }
 
 class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
     private var recorder: RenderNode? = null
+
+    var heldFill: Int? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            heldChanged()
+        }
+
+    var heldUntil: String? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            heldCover = null
+            heldChanged()
+        }
+
+    private var heldCover: java.lang.ref.WeakReference<View>? = null
+    private var heldDrawn: Int? = null
+
+    internal var findCover: (String) -> View? = { id -> com.facebook.react.uimanager.util.ReactFindViewUtil.findView(rootView, id) }
+
+    internal fun heldNow(): Int? {
+        val until = heldUntil ?: return FrostHold.held(heldFill, null)
+        if (heldFill == null) return null
+        val cover = heldCover?.get()?.takeIf { it.isAttachedToWindow } ?: findCover(until)?.also { heldCover = java.lang.ref.WeakReference(it) }
+        return FrostHold.held(heldFill, FrostHold.coverShown(cover))
+    }
+
+    internal fun recheckHold(): Boolean {
+        val now = heldNow()
+        if (now == heldDrawn) return false
+        heldDrawn = now
+        FrostSources.redrawFrostsOf(this)
+        return true
+    }
+
+    private fun heldChanged() {
+        recheckHold()
+        invalidate()
+    }
 
     internal val node: RenderNode? get() = recorder
 
@@ -1475,7 +1534,30 @@ class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(conte
 
     internal fun backdrop(): DeckBackdropView? = finding.backdrop
 
+    internal var findScroller: () -> View? = { FrostPage.pageView(this) }
+
+    private var scroller: WeakReference<View>? = null
+
+    internal fun pageScroll(): Long? {
+        val view = scrollingPage() ?: return null
+        return (view.scrollX.toLong() shl 32) or (view.scrollY.toLong() and 0xFFFFFFFFL)
+    }
+
+    private fun scrollingPage(): View? = scroller?.get()?.takeIf { it.isAttachedToWindow } ?: findScroller()?.also { scroller = WeakReference(it) }
+
+    private var tonePage: WeakReference<PageView>? = null
+
+    internal var findPageTone: () -> com.ardia.browser.PageTone? = {
+        val page = tonePage?.get()?.takeIf { it.isAttachedToWindow }
+            ?: generateSequence(scrollingPage()?.parent) { it.parent }.filterIsInstance<PageView>().firstOrNull()?.also { tonePage = WeakReference(it) }
+        page?.glassTone
+    }
+
+    internal fun pageTone(): com.ardia.browser.PageTone? = if (holdsPage) findPageTone() else null
+
     private val laidOut = ViewTreeObserver.OnGlobalLayoutListener {
+        scroller = null
+        tonePage = null
         val pageBefore = if (pageKnown) pageHeld else null
         pageKnown = false
         val before = knownFinding
@@ -1518,7 +1600,10 @@ class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(conte
             }
         }
         val strip = strips.getOrPut(key) { FrostStrip(key) }
-        if (strip.consumers.add(frost)) strip.stale = true
+        if (strip.consumers.add(frost)) {
+            strip.stale = true
+            FrostSources.consumersChanged()
+        }
         strip.discardRetiredBefore(drawingTime)
         if (strip.stale || strip.laidOutAt != drawingTime || !strip.covers(FrostStrip.place(wanted, width, height, key.scale))) layout(strip, drawingTime, frost)
         if (evicted) publishStats()
@@ -1540,13 +1625,19 @@ class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(conte
                 strip.wakeOneConsumer()
             }
         }
-        if (changed) publishStats()
+        if (changed) {
+            publishStats()
+            FrostSources.consumersChanged()
+        }
     }
+
+    internal val stripConsumers: Int get() = strips.values.sumOf { it.consumers.size }
 
     private var stripsBehind = false
 
     private val beforeDraw = ViewTreeObserver.OnPreDrawListener {
         if (stripsBehind) refreshStrips()
+        if (heldFill != null || heldDrawn != null) recheckHold()
         true
     }
 
@@ -1575,6 +1666,7 @@ class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(conte
             strip.laidOutAt = drawingTime
             return
         }
+        val routedBefore = if (strip.stale) relabel(strip, sharing) else null
         val placed = FrostStrip.place(area, width, height, strip.key.scale)
         val slots = FrostStrip.slotOrder(sharing.mapNotNull { consumer -> consumer.lensIn(this, placed, strip.key.scale)?.let { consumer to it } }) { it.first.number }
         val lenses = LiquidGlassRules.lensField(slots.map { it.second }, resources.displayMetrics.density, strip.key.scale, strip.key.saturation)
@@ -1583,21 +1675,35 @@ class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(conte
             strip.laidOutAt = drawingTime
             return
         }
-        val routedBefore = sharing.associateWith { strip.nodeFor(it) }
+        val routed = routedBefore ?: sharing.associateWith { strip.nodeFor(it) }
         strip.record(content, placed, drawingTime, lenses, slotted, sharing)
         strip.stale = false
-        for ((consumer, node) in routedBefore) if (consumer !== drawing && strip.nodeFor(consumer) !== node) consumer.invalidate()
+        for ((consumer, node) in routed) if (consumer !== drawing && strip.nodeFor(consumer) !== node) consumer.invalidate()
         publishStats()
         LookActivity.stripRecords += 1
     }
 
+    private fun relabel(strip: FrostStrip, sharing: List<FrostView>): Map<FrostView, RenderNode>? {
+        val label = FrostStrip.label(sourceId, sharing.map { it.role })
+        if (label == strip.label) return null
+        val routed = sharing.associateWith { strip.nodeFor(it) }
+        strip.relabel(label)
+        return routed
+    }
+
     private fun stopRecording() {
-        recorder?.discardDisplayList()
+        val was = recorder
+        was?.discardDisplayList()
         recorder = null
+        val consumers = strips.isNotEmpty()
         strips.values.forEach(FrostStrip::release)
         strips.clear()
         publishStats()
+        if (was != null) LookTrace.flag(recordingCounter, false)
+        if (consumers) FrostSources.consumersChanged()
     }
+
+    private val recordingCounter: String get() = "ardiaSourceRecording:${sourceId ?: "unnamed"}"
 
     internal fun release() {
         stopRecording()
@@ -1632,7 +1738,7 @@ class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(conte
             return
         }
         val fresh = recorder == null
-        val node = recorder ?: RenderNode("ardiaFrostSource").also { recorder = it }
+        val node = recorder ?: RenderNode("ardiaFrostSource:${sourceId ?: "unnamed"}").also { recorder = it }
         LookActivity.sourceRecordings += 1
         node.setPosition(0, 0, width, height)
         node.setUseCompositingLayer(holdsPage, null)
@@ -1643,6 +1749,7 @@ class FrostSourceView(context: Context, appContext: AppContext) : ExpoView(conte
             node.endRecording()
         }
         canvas.drawRenderNode(node)
+        if (fresh) LookTrace.flag(recordingCounter, true)
         if (fresh) FrostSources.redrawFrostsOf(this) else FrostSources.wakeFrostsWaitingOn(this)
     }
 }
@@ -1654,6 +1761,14 @@ internal object FrostPage {
     const val INSIDE_SOURCE = "inside its own source"
 
     fun unsourced(choice: Choice?): Boolean = choice?.path == Path.Fallback && (choice.reason == NO_SOURCE || choice.reason == INSIDE_SOURCE)
+
+    fun pageView(view: View): View? {
+        if (view.visibility != View.VISIBLE) return null
+        if (view is android.webkit.WebView) return view.takeIf { it.width > 0 && it.height > 0 }
+        if (view !is android.view.ViewGroup) return null
+        for (index in 0 until view.childCount) pageView(view.getChildAt(index))?.let { return it }
+        return null
+    }
 
     fun holdsPage(view: View, sized: (View) -> Boolean = { it.width > 0 && it.height > 0 }): Boolean {
         if (view.visibility != View.VISIBLE) return false
@@ -1707,8 +1822,11 @@ internal object FrostPage {
 internal class FrostStrip(val key: Key, private val afterNextFrame: (() -> Unit) -> Unit = FrostStrip::afterNextFrame) {
     data class Key(val blurPx: Float, val saturation: Float, val scale: Float)
 
-    val node = RenderNode("ardiaFrostStrip").apply { setUseCompositingLayer(true, null) }
-    private val filtered = RenderNode("ardiaFrostStripFiltered")
+    var label: String = UNLABELLED
+        private set
+    var node = RenderNode(NODE_NAME).apply { setUseCompositingLayer(true, null) }
+        private set
+    private var filtered = RenderNode(FILTERED_NAME)
     private var plainNode: RenderNode? = null
     private var plainFiltered: RenderNode? = null
     val consumers = LinkedHashSet<FrostView>()
@@ -1782,8 +1900,8 @@ internal class FrostStrip(val key: Key, private val afterNextFrame: (() -> Unit)
         slotted = slots
         val plainWanted = lensed > 0 && drawers.any { it !in slots }
         if (plainWanted) {
-            val outer = plainNode ?: RenderNode("ardiaFrostStripPlain").apply { setUseCompositingLayer(true, null) }.also { plainNode = it }
-            val inner = plainFiltered ?: RenderNode("ardiaFrostStripPlainFiltered").also { plainFiltered = it }
+            val outer = plainNode ?: RenderNode(named(PLAIN_NAME)).apply { setUseCompositingLayer(true, null) }.also { plainNode = it }
+            val inner = plainFiltered ?: RenderNode(named(PLAIN_FILTERED_NAME)).also { plainFiltered = it }
             outer.setPosition(scaledLeft, scaledTop, scaledLeft + scaledWidth, scaledTop + scaledHeight)
             inner.setPosition(0, 0, scaledWidth, scaledHeight)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) inner.setRenderEffect(FrostStrip.frosted(key.blurPx / key.scale, key.saturation))
@@ -1791,6 +1909,23 @@ internal class FrostStrip(val key: Key, private val afterNextFrame: (() -> Unit)
             dropPlain()
         }
         draw(source)
+    }
+
+    private fun named(base: String): String = if (label == UNLABELLED) base else "$base:$label"
+
+    fun relabel(next: String) {
+        if (next == label) return
+        val gone = listOf(node, filtered)
+        label = next
+        node = RenderNode(named(NODE_NAME)).apply { setUseCompositingLayer(true, null) }
+        filtered = RenderNode(named(FILTERED_NAME))
+        gone.forEach { retired += it to laidOutAt }
+        afterNextFrame { discard(gone) }
+        dropPlain()
+        effectSet = false
+        lensesApplied = null
+        lensed = 0
+        stale = true
     }
 
     private val retired = ArrayList<Pair<RenderNode, Long>>()
@@ -1864,6 +1999,15 @@ internal class FrostStrip(val key: Key, private val afterNextFrame: (() -> Unit)
     val bytes: Long get() = if (width <= 0 || height <= 0) 0L else ceil(width / key.scale).toLong() * ceil(height / key.scale).toLong() * 4 * (if (holdsPlain) 4 else 2)
 
     companion object {
+        const val NODE_NAME = "ardiaFrostStrip"
+        const val FILTERED_NAME = "ardiaFrostStripFiltered"
+        const val PLAIN_NAME = "ardiaFrostStripPlain"
+        const val PLAIN_FILTERED_NAME = "ardiaFrostStripPlainFiltered"
+        const val UNLABELLED = ""
+        const val UNNAMED_ROLE = "unnamed"
+
+        fun label(source: String?, roles: List<String>): String = "${source ?: UNNAMED_ROLE}:${roles.distinct().sorted().joinToString("+")}"
+
         fun afterNextFrame(work: () -> Unit) {
             android.view.Choreographer.getInstance().postFrameCallback { work() }
         }
@@ -1922,6 +2066,8 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
 
     internal val number = FrostRefresh.nextNumber()
 
+    internal val role: String get() = name?.takeIf { it.isNotBlank() } ?: FrostStrip.UNNAMED_ROLE
+
     internal val logLabel: String get() = FrostRefresh.label(name, source, variant, number)
     private var joined: FrostSourceView? = null
     var cornerRadius: Float = 0f
@@ -1936,6 +2082,8 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bounds = RectF()
     private val clip = Path()
+    private val edgeBox = RectF()
+    private val edgePath = Path()
     private val here = IntArray(2)
     private val there = IntArray(2)
     private var lastOffset = Long.MIN_VALUE
@@ -1966,14 +2114,240 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
     internal var lastChoice: FrostPage.Choice? = null
         private set
 
+    var sampleHold: String? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            dropSample()
+            watchPage(value != null && isAttachedToWindow)
+            invalidate()
+        }
+
+    internal var sampleCapture: SampleCapture = LayerCapture
+
+    internal var heldSample: HeldSample? = null
+        private set
+
+    internal var sampleHeld = false
+        private set
+
+    internal var pageScrolling = false
+        private set
+
+    internal var samplesCaptured = 0L
+        private set
+
+    private var capture: Any? = null
+    private var captureTries = 0
+    private var scrollMark: Long? = null
+    private var watchingPage = false
+    private var drawnMargin = 0f
+    private var drawnScale = 1f
+    private val samplePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val sampleBox = RectF()
+    private val holdCounter: String get() = "ardiaSampleHeld:$role"
+    private val scrollCounter: String get() = "ardiaSampleScroll:$role"
+
+    private val pageScrollListener = ViewTreeObserver.OnScrollChangedListener { pageScrolled() }
+
+    private val scrollSettled = Runnable { settleScroll() }
+
+    private fun watchPage(on: Boolean) {
+        if (on == watchingPage) return
+        watchingPage = on
+        if (on) {
+            viewTreeObserver.addOnScrollChangedListener(pageScrollListener)
+            scrollMark = FrostSources.find(source)?.pageScroll()
+        } else {
+            viewTreeObserver.removeOnScrollChangedListener(pageScrollListener)
+            scrollMark = null
+            settleScroll()
+        }
+    }
+
+    internal fun pageScrolled() {
+        if (sampleHold == null) return
+        val mark = FrostSources.find(source)?.pageScroll() ?: return
+        val before = scrollMark
+        scrollMark = mark
+        if (before == null || before == mark) return
+        removeCallbacks(scrollSettled)
+        postDelayed(scrollSettled, SampleHoldRules.SETTLE_MS)
+        if (pageScrolling) return
+        pageScrolling = true
+        captureTries = 0
+        LookTrace.flag(scrollCounter, true)
+        if (heldSample != null) invalidate() else requestSample()
+    }
+
+    internal fun settleScroll() {
+        removeCallbacks(scrollSettled)
+        if (!pageScrolling) return
+        pageScrolling = false
+        LookTrace.flag(scrollCounter, false)
+        invalidate()
+    }
+
+    private fun dropSample() {
+        heldSample = null
+        capture = null
+        markHeld(false)
+    }
+
+    private fun markHeld(on: Boolean) {
+        if (sampleHeld == on) return
+        sampleHeld = on
+        LookTrace.flag(holdCounter, on)
+        if (on) forgetLayer()
+        FrostSources.sourceChanged(source)
+    }
+
+    private fun sampleStamp(from: FrostSourceView, style: com.ardia.design.FrostedStyle, margin: Float, scale: Float, offset: Long = offsetTo(from)): SampleHoldRules.Stamp? {
+        val key = sampleHold ?: return null
+        val blur = style.blurRadius.value * density
+        return SampleHoldRules.Stamp(key, width, height, offset, isDark, lookOrNull, blur, style.saturation, scale, margin)
+    }
+
+    private fun requestSample() {
+        if (capture != null || sampleHold == null || captureTries >= SampleHoldRules.CAPTURE_TRIES) return
+        val node = blurNode ?: return
+        if (lastChoice?.path != FrostPage.Path.Live) return
+        val from = FrostSources.find(source) ?: return
+        val stamp = sampleStamp(from, LookRules.frost(variant, lookOrNull), drawnMargin, drawnScale, lastOffset) ?: return
+        val width = layerWidth
+        val height = layerHeight
+        val token = Any()
+        capture = token
+        captureTries += 1
+        post {
+            if (capture !== token) return@post
+            if (blurNode !== node || sampleHold != stamp.key) {
+                capture = null
+                return@post
+            }
+            sampleCapture.capture(node, width, height) { bitmap ->
+                if (capture !== token) return@capture
+                capture = null
+                if (bitmap == null || sampleHold != stamp.key) return@capture
+                samplesCaptured += 1
+                heldSample = HeldSample(bitmap, stamp, width, height)
+                if (pageScrolling) invalidate()
+            }
+        }
+    }
+
+    private fun drawSample(canvas: Canvas, sample: HeldSample, plate: Plate): Boolean {
+        sampleBox.set(0f, 0f, sample.layerWidth.toFloat(), sample.layerHeight.toFloat())
+        return drawPlate(canvas, sample.layerWidth, sample.layerHeight, sample.stamp.margin, sample.stamp.scale, plate) { it.drawBitmap(sample.bitmap, null, sampleBox, samplePaint) }
+    }
+
+    internal class Plate(val tint: Int, val dark: Boolean, val limit: GlassReadability.Limit)
+
+    private var plateNode: RenderNode? = null
+    private var plateKey: ReadablePlate.Key? = null
+    private var plateEffect: RenderEffect? = null
+    private val pulls = PullWatch()
+    private val tone = ToneEase()
+
+    internal var platesDrawn = 0L
+        private set
+    internal var veilsDrawn = 0L
+        private set
+
+    internal val platePulled: Boolean get() = pulls.pulled
+
+    internal open fun overTint(dark: Boolean): Int? = null
+
+    private fun plateTint(style: com.ardia.design.FrostedStyle, dark: Boolean): Int {
+        val styled = style.tint.resolve(dark).toArgb()
+        return overTint(dark)?.let { GlassReadability.over(it, styled) } ?: styled
+    }
+
+    private fun plateEffect(plate: Plate): RenderEffect? {
+        if (Build.VERSION.SDK_INT < LiquidGlassRules.LENS_MIN_SDK) return null
+        val key = ReadablePlate.Key(plate.tint, plate.limit.ceiling, plate.limit.floor)
+        if (key == plateKey && plateEffect != null) return plateEffect
+        val made = GlassShaders.readableFor(key) ?: return null
+        plateKey = key
+        plateEffect = made
+        return made
+    }
+
+    private fun drawPlate(canvas: Canvas, layerWidth: Int, layerHeight: Int, margin: Float, scale: Float, plate: Plate, content: (Canvas) -> Unit): Boolean {
+        val effect = if (canvas.isHardwareAccelerated) plateEffect(plate) else null
+        canvas.save()
+        canvas.clipPath(clip)
+        canvas.translate(-margin, -margin)
+        canvas.scale(scale, scale)
+        if (effect != null) {
+            val node = plateNode ?: RenderNode("ardiaPlate:$role").also { plateNode = it }
+            node.setPosition(0, 0, layerWidth.coerceAtLeast(1), layerHeight.coerceAtLeast(1))
+            node.setRenderEffect(effect)
+            val recording = node.beginRecording()
+            try {
+                content(recording)
+            } finally {
+                node.endRecording()
+            }
+            canvas.drawRenderNode(node)
+            canvas.restore()
+            platesDrawn += 1
+            return true
+        }
+        content(canvas)
+        canvas.restore()
+        val veil = GlassReadability.veil(plate.tint, plate.dark)
+        paint.style = Paint.Style.FILL
+        paint.color = veil
+        canvas.drawPath(clip, paint)
+        veilsDrawn += 1
+        pulls.note(veil != plate.tint)
+        return false
+    }
+
+    private fun fillPlate(canvas: Canvas, fill: Int, plate: Plate) {
+        val drawn = GlassReadability.plateFill(fill, plate.dark, plate.limit)
+        pulls.note(if (drawn == fill) false else GlassReadability.plateFill(fill, plate.dark, GlassReadability.steady(plate.dark)) != fill)
+        paint.style = Paint.Style.FILL
+        paint.color = drawn
+        canvas.drawPath(clip, paint)
+    }
+
+    private var estimatedFrom = 0
+    private var estimatedTint = 0
+    private var estimatedDark = false
+    private var estimated = false
+
+    private fun notePageEstimate(from: FrostSourceView, plate: Plate, saturation: Float) {
+        val under = from.pageTone()
+        val page = if (under == null) null else if (isInUpperHalfOf(from)) under.top ?: under.bottom else under.bottom ?: under.top
+        if (page == null) return pulls.note(false)
+        if (page != estimatedFrom || plate.tint != estimatedTint || plate.dark != estimatedDark) {
+            estimatedFrom = page
+            estimatedTint = plate.tint
+            estimatedDark = plate.dark
+            estimated = GlassReadability.pulls(GlassReadability.estimatedPlate(page, saturation, plate.tint), plate.dark)
+        }
+        pulls.note(estimated)
+    }
+
+    private fun isInUpperHalfOf(from: View): Boolean {
+        val offset = offsetTo(from)
+        val top = -offset.toInt()
+        return top + height / 2 < from.height / 2
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         viewTreeObserver.addOnPreDrawListener(moved)
         FrostSources.attach(this)
         FrostSources.sourceChanged(source)
+        watchPage(sampleHold != null)
     }
 
     override fun onDetachedFromWindow() {
+        watchPage(false)
+        dropSample()
         FrostSources.detach(this)
         viewTreeObserver.removeOnPreDrawListener(moved)
         forgetLayer()
@@ -2015,6 +2389,8 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
         joined = null
         blurNode?.discardDisplayList()
         blurNode = null
+        plateNode?.discardDisplayList()
+        plateNode = null
         layerWidth = 0
         layerHeight = 0
     }
@@ -2025,7 +2401,9 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
 
     internal fun wantsSource(): Boolean {
         if (!canBlur()) return false
+        if (sampleHeld) return false
         val from = FrostSources.find(source)
+        if (from?.heldNow() != null) return true
         return FrostPage.wantsSource(lastChoice, onlyBackdropUnder = from?.holdsOnlyBackdrop == true, blurOverBackdrop = blursBackdrop(), holdsPage = from?.holdsPage == true, pageMode = effectivePageMode())
     }
 
@@ -2047,12 +2425,33 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
     override fun drawLook(canvas: Canvas) {
         val dark = isDark
         val style = LookRules.frost(variant, lookOrNull)
+        val (limit, easing) = tone.limit(dark)
+        if (easing) postInvalidateOnAnimation()
+        val plate = Plate(plateTint(style, dark), dark, limit)
         val radius = cornerRadius * density
         bounds.set(0f, 0f, width.toFloat(), height.toFloat())
         clip.reset()
         clip.addRoundRect(bounds, radius, radius, Path.Direction.CW)
         val from = FrostSources.find(source)
+        val held = from?.heldNow()
+        if (held != null) {
+            report(FrostPage.Choice(FrostPage.Path.Solid, FrostHold.REASON), from.finding.why)
+            fillPlate(canvas, GlassReadability.over(plate.tint, held), plate)
+            if (!drawsEdgeLast) drawEdge(canvas, style, dark)
+            return
+        }
         val blurs = canBlur()
+        val sample = heldSample
+        val stampNow = if (sample != null && from != null) sampleStamp(from, style, sample.stamp.margin, sample.stamp.scale) else null
+        if (SampleHoldRules.holds(sampleHold, pageScrolling, samplesNow && blurs, sample?.stamp, stampNow)) {
+            markHeld(true)
+            report(FrostPage.Choice(FrostPage.Path.Solid, SampleHoldRules.HELD_REASON), from?.finding?.why)
+            if (drawSample(canvas, sample!!, plate) && from != null) notePageEstimate(from, plate, style.saturation)
+            if (!drawsEdgeLast) drawEdge(canvas, style, dark)
+            return
+        }
+        markHeld(false)
+        if (sample != null && sample.stamp != stampNow) heldSample = null
         val choice = FrostPage.choose(
             blurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Frosting.isBlurSupported,
             reduceTransparency = reduceTransparency,
@@ -2069,8 +2468,14 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
             onScreen = onScreen(),
         )
         report(choice, from?.finding?.why)
+        val bridge = heldSample
+        if (bridge != null && SampleHoldRules.bridges(sampleHold, choice, bridge.stamp, stampNow)) {
+            if (drawSample(canvas, bridge, plate) && from != null) notePageEstimate(from, plate, style.saturation)
+            if (!drawsEdgeLast) drawEdge(canvas, style, dark)
+            return
+        }
         if (choice.path == FrostPage.Path.Live && from != null) {
-            val layerNode = blurNode ?: RenderNode("ardiaFrost").also { blurNode = it }
+            val layerNode = blurNode ?: RenderNode("ardiaFrost:$role").also { blurNode = it }
             val blur = style.blurRadius.value * density
             val scale = FrostScale.of(blur)
             val margin = LiquidGlassRules.marginPx(blur, lensReach())
@@ -2092,28 +2497,37 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
             } finally {
                 layerNode.endRecording()
             }
-            canvas.save()
-            canvas.clipPath(clip)
-            canvas.translate(-margin, -margin)
-            canvas.scale(scale, scale)
-            canvas.drawRenderNode(layerNode)
-            canvas.restore()
-            paint.style = Paint.Style.FILL
-            paint.color = style.tint.resolve(dark).toArgb()
-            canvas.drawPath(clip, paint)
-        } else if (choice.path == FrostPage.Path.Tinted && from != null && tintedFill(canvas, from, style, dark)) {
+            if (drawPlate(canvas, layerWidth, layerHeight, margin, scale, plate) { it.drawRenderNode(layerNode) }) notePageEstimate(from, plate, style.saturation)
+            drawnMargin = margin
+            drawnScale = scale
+            if (!pageScrolling) heldSample = null else if (heldSample == null) requestSample()
+        } else if (choice.path == FrostPage.Path.Tinted && from != null && tintedFill(canvas, from, style, plate)) {
             if (blurNode != null || joined != null) forgetLayer()
         } else {
             if (blurNode != null || joined != null) forgetLayer()
-            paint.style = Paint.Style.FILL
-            paint.color = solidFill(dark) ?: style.fallback.resolve(dark).toArgb()
-            canvas.drawPath(clip, paint)
+            val fill = solidFill(dark) ?: style.fallback.resolve(dark).toArgb()
+            fillPlate(canvas, overTint(dark)?.let { GlassReadability.over(it, fill) } ?: fill, plate)
         }
+        if (!drawsEdgeLast) drawEdge(canvas, style, dark)
+    }
+
+    protected open val drawsEdgeLast: Boolean = false
+
+    protected fun drawEdgeOnTop(canvas: Canvas) = drawEdge(canvas, LookRules.frost(variant, lookOrNull), isDark)
+
+    private fun drawEdge(canvas: Canvas, style: com.ardia.design.FrostedStyle, dark: Boolean) {
         style.edge?.let { edge ->
+            val width = style.edgeWidth.value * density
+            val inset = GlassEdge.inset(width)
+            edgeBox.set(bounds)
+            edgeBox.inset(inset, inset)
+            val radius = GlassEdge.radius(cornerRadius * density, width)
+            edgePath.reset()
+            edgePath.addRoundRect(edgeBox, radius, radius, Path.Direction.CW)
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = style.edgeWidth.value * density
+            paint.strokeWidth = width
             paint.color = edge.resolve(dark).toArgb()
-            canvas.drawPath(clip, paint)
+            canvas.drawPath(edgePath, paint)
         }
     }
 
@@ -2152,10 +2566,16 @@ open class FrostView(context: Context, appContext: AppContext) : LookView(contex
         invalidate()
     }
 
-    private fun tintedFill(canvas: Canvas, from: FrostSourceView, style: com.ardia.design.FrostedStyle, dark: Boolean): Boolean {
-        if (!tintColours(from, style, dark)) return false
+    private fun tintedFill(canvas: Canvas, from: FrostSourceView, style: com.ardia.design.FrostedStyle, plate: Plate): Boolean {
+        if (!tintColours(from, style, plate.dark)) return false
+        val over = overTint(plate.dark)
+        val top = over?.let { GlassReadability.over(it, tinted[0]) } ?: tinted[0]
+        val bottom = over?.let { GlassReadability.over(it, tinted[1]) } ?: tinted[1]
+        val shownTop = GlassReadability.readable(top, plate.limit)
+        val shownBottom = GlassReadability.readable(bottom, plate.limit)
+        pulls.note(GlassReadability.pulls(top, plate.dark) || GlassReadability.pulls(bottom, plate.dark))
         paint.style = Paint.Style.FILL
-        paint.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), tinted[0], tinted[1], Shader.TileMode.CLAMP)
+        paint.shader = LinearGradient(0f, 0f, 0f, height.toFloat(), shownTop, shownBottom, Shader.TileMode.CLAMP)
         canvas.drawPath(clip, paint)
         paint.shader = null
         drawnTint[0] = tinted[0]

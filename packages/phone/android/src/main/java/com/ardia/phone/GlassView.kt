@@ -236,12 +236,17 @@ class GlassView(context: Context, appContext: AppContext) : FrostView(context, a
         }
     }
 
+    internal fun hostedBy(host: GlassBackdropView) {
+        if (backdrop === host) return
+        backdrop?.release(this)
+        backdrop = host
+        host.host(this)
+        super.invalidate()
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        backdrop = GlassBackdropView.under(this)?.also {
-            it.host(this)
-            super.invalidate()
-        }
+        GlassBackdropView.under(this)?.let(::hostedBy)
         lastChoice?.let(unsourced::settled)
     }
 
@@ -296,17 +301,17 @@ class GlassView(context: Context, appContext: AppContext) : FrostView(context, a
         }
     }
 
+    override fun overTint(dark: Boolean): Int? = tint
+
+    override val drawsEdgeLast: Boolean get() = !isClassic
+
     private fun drawGlass(canvas: Canvas) {
         super.drawLook(canvas)
         box.set(0f, 0f, width.toFloat(), height.toFloat())
         outlinePath.reset()
         outlinePath.addRoundRect(box, radiusPx, radiusPx, Path.Direction.CW)
-        tint?.let { tinting ->
-            paint.style = Paint.Style.FILL
-            paint.color = tinting
-            canvas.drawPath(outlinePath, paint)
-        }
         if (drawsRim && canvas.isHardwareAccelerated) drawRim(canvas)
+        drawEdgeOnTop(canvas)
     }
 
     private fun drawRim(canvas: Canvas) {
@@ -334,13 +339,37 @@ class GlassView(context: Context, appContext: AppContext) : FrostView(context, a
         paint.color = GlassRules.classicFill(tinted, dark, look.surface.resolve(dark).toArgb(), classicFill)
         canvas.drawPath(outlinePath, paint)
         val edge = GlassRules.CLASSIC_EDGE_DP * density
-        box.inset(edge / 2f, edge / 2f)
+        val inset = GlassEdge.inset(edge)
+        box.inset(inset, inset)
         outlinePath.reset()
-        outlinePath.addRoundRect(box, (radiusPx - edge / 2f).coerceAtLeast(0f), (radiusPx - edge / 2f).coerceAtLeast(0f), Path.Direction.CW)
+        val edgeRadius = GlassEdge.radius(radiusPx, edge)
+        outlinePath.addRoundRect(box, edgeRadius, edgeRadius, Path.Direction.CW)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = edge
         paint.color = GlassRules.classicEdge(dark)
         canvas.drawPath(outlinePath, paint)
+    }
+}
+
+internal object GlassAttachment {
+    var backdrops = 0
+        private set
+    var hosted = 0
+        private set
+
+    fun backdrops(change: Int) {
+        backdrops += change
+        count("ardiaGlassBackdrops", backdrops)
+    }
+
+    fun hosted(change: Int) {
+        if (change == 0) return
+        hosted += change
+        count("ardiaGlassHosted", hosted)
+    }
+
+    private fun count(name: String, value: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && android.os.Trace.isEnabled()) android.os.Trace.setCounter(name, value.toLong())
     }
 }
 
@@ -369,23 +398,42 @@ class GlassBackdropView(context: Context, appContext: AppContext) : ExpoView(con
         if (glass in hosted) return
         hosted += glass
         hosted.sortWith(GlassBackdropView::treeOrder)
+        GlassAttachment.hosted(1)
         invalidate()
     }
 
     internal fun release(glass: GlassView) {
         if (!hosted.remove(glass)) return
         drawn.remove(glass)
+        GlassAttachment.hosted(-1)
         invalidate()
     }
 
+    internal var placementsChecked = 0
+        private set
+
+    internal val parked: Boolean get() = drawn.isEmpty() && hosted.none { it.samplesNow }
+
     private val moved = ViewTreeObserver.OnPreDrawListener {
-        if (hosted.any { placement(it) != drawn[it] }) invalidate()
+        if (!parked && hosted.any { placement(it) != drawn[it] }) invalidate()
         true
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         viewTreeObserver.addOnPreDrawListener(moved)
+        GlassAttachment.backdrops(1)
+        adoptGlassesAfter()
+    }
+
+    private fun adoptGlassesAfter() {
+        val parent = parent as? android.view.ViewGroup ?: return
+        for (index in parent.indexOfChild(this) + 1 until parent.childCount) adoptIn(parent.getChildAt(index))
+    }
+
+    private fun adoptIn(view: View) {
+        if (view is GlassView && view.isAttachedToWindow && under(view) === this) view.hostedBy(this)
+        if (view is android.view.ViewGroup) for (index in 0 until view.childCount) adoptIn(view.getChildAt(index))
     }
 
     override fun onDetachedFromWindow() {
@@ -393,6 +441,8 @@ class GlassBackdropView(context: Context, appContext: AppContext) : ExpoView(con
         drawn.clear()
         val left = hosted.toList()
         hosted.clear()
+        GlassAttachment.hosted(-left.size)
+        GlassAttachment.backdrops(-1)
         left.forEach { it.backdropGone(this) }
         super.onDetachedFromWindow()
     }
@@ -403,6 +453,7 @@ class GlassBackdropView(context: Context, appContext: AppContext) : ExpoView(con
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) = Unit
 
     internal fun placement(glass: GlassView): Placement? {
+        placementsChecked += 1
         if (!glass.samplesNow || glass.width <= 0 || glass.height <= 0) return null
         val stop = parent
         var alpha = 1f

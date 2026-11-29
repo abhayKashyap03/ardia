@@ -12,7 +12,7 @@ import { useTheme } from "./theme";
 import { buttonMotion, usePressMotion, usePressScaleMotion } from "./motion";
 import { capsule, iconButton, opacity, radius as radii, space, font as typeScale, weight as weights, type ColorRole, type IconButtonSize, type Space, type TypeSize, type Weight } from "./tokens";
 
-export type ButtonHit = { width: number; height: number; plateX: number; plateY: number; box?: number; radius?: number };
+export type ButtonHit = { width: number; height: number; plateX: number; plateY: number; box?: number; radius?: number; topLeftRadius?: number };
 
 export type IconPalette = { icon: string; iconDisabled: string; hover: string; pressed: string };
 
@@ -31,6 +31,7 @@ type IconBase = {
   children?: ReactNode;
   box?: number;
   glyphBox?: number;
+  centresInk?: SymbolProps["centresInk"];
   radius?: number;
   weight?: SymbolProps["weight"];
   tooltip?: string;
@@ -139,7 +140,7 @@ function IconButtonView(props: IconProps) {
       <Image source={{ uri: image }} style={{ width: IMAGE_SIZE, height: IMAGE_SIZE, opacity: disabled ? opacity.disabled : 1 }} />
     </View>
   ) : icon ? (
-    drawnSymbol({ name: icon, size: metrics.glyph, weight, color: ink, style: { width: glyphFrame, height: glyphFrame } })
+    drawnSymbol({ name: icon, size: metrics.glyph, weight, color: ink, centresInk: props.centresInk, style: { width: glyphFrame, height: glyphFrame } })
   ) : null);
   const [lit, setLit] = useState(() => !disabled && !!active);
   if (!lit && !disabled && (hovered || !!active)) setLit(true);
@@ -161,7 +162,7 @@ function IconButtonView(props: IconProps) {
         justifyContent: "center",
       }}
     >
-      {lit ? <HoverFill shown={!disabled && (pressed || !!active || hovered)} instant={!!active} color={pressed || active ? pressedFill : hover} radius={plateRadius} /> : null}
+      {lit ? <HoverFill shown={!disabled && (pressed || !!active || hovered)} instant={!!active} color={pressed || active ? pressedFill : hover} radius={plateRadius} topLeftRadius={hit?.topLeftRadius} /> : null}
       {face}
       {badge}
     </View>

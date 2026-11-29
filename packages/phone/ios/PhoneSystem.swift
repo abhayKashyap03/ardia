@@ -130,6 +130,11 @@ public final class SystemModule: Module {
   public func definition() -> ModuleDefinition {
     Name("ArdiaPhoneSystem")
 
+    OnCreate {
+      PhoneExits.shared.follow(sharing: UsageConsent.state().sharing)
+      DispatchQueue.main.async { MainActor.assumeIsolated { KeyboardWarmUp.watchTouches() } }
+    }
+
     Events("onSystemLink")
 
     OnStartObserving {
@@ -157,6 +162,7 @@ public final class SystemModule: Module {
 
     Function("setUsageConsent") { (sharing: Bool) in
       UsageConsent.set(sharing: sharing)
+      PhoneExits.shared.follow(sharing: sharing)
     }
 
     Function("takePendingCounts") { () -> [String: Int] in
@@ -165,6 +171,10 @@ public final class SystemModule: Module {
 
     Function("peekPendingCounts") { () -> [String: Int] in
       PendingCounts.peek()
+    }
+
+    Function("takeExits") { () -> [[String: Any]] in
+      PhoneExits.take()
     }
 
     Function("processStartedAt") { () -> Double? in
@@ -181,6 +191,18 @@ public final class SystemModule: Module {
 
     AsyncFunction("initialLink") { () -> [String: Any]? in
       MainActor.assumeIsolated { PhoneSystemLinks.shared.takeInitial() }
+    }.runOnQueue(.main)
+
+    AsyncFunction("prepareKeyboardWarmUp") { () in
+      MainActor.assumeIsolated { KeyboardWarmUp.watchTouches() }
+    }.runOnQueue(.main)
+
+    AsyncFunction("warmKeyboard") { () -> [String: Any] in
+      MainActor.assumeIsolated { KeyboardWarmUp.attempt() }
+    }.runOnQueue(.main)
+
+    AsyncFunction("endKeyboardWarmUp") { () in
+      MainActor.assumeIsolated { KeyboardWarmUp.finish() }
     }.runOnQueue(.main)
   }
 }

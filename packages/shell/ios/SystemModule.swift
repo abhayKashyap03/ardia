@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 public class SystemModule: Module, SystemNative {
   static var backgroundInstance: Bool { LaunchConfig.shared.background }
+  static let releaseBundleIdentifier = "com.ardia.browser"
 
   static func isDefaultBrowser() -> Bool {
     guard let probe = URL(string: "https://example.com"),
@@ -44,6 +45,10 @@ public class SystemModule: Module, SystemNative {
       NSLog("ArdiaSystem: background instance, not changing launch at login")
       return
     }
+    if Bundle.main.bundleIdentifier != releaseBundleIdentifier {
+      NSLog("ArdiaSystem: test copy %@, not changing launch at login", Bundle.main.bundleIdentifier ?? "?")
+      return
+    }
     if enabled {
       try SMAppService.mainApp.register()
     } else {
@@ -53,13 +58,15 @@ public class SystemModule: Module, SystemNative {
 
   static func fileExists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
 
-  static func openFile(_ path: String) -> Bool {
-    guard FileManager.default.fileExists(atPath: path) else { return false }
+  static func openFile(_ path: String, _ promise: Promise) {
+    guard FileManager.default.fileExists(atPath: path) else { return promise.resolve(false) }
     if LaunchConfig.shared.background {
       NSLog("ArdiaSystem: background instance, not opening %@", path)
-      return true
+      return promise.resolve(true)
     }
-    return NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    NSWorkspace.shared.open(URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration()) { _, error in
+      promise.resolve(error == nil)
+    }
   }
 
   static func revealFile(_ path: String) -> Bool {

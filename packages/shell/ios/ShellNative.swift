@@ -208,6 +208,8 @@ protocol FocusNative {
   static func saveKeyResponder(_ windowId: String) -> Int
   static func restoreKeyResponder(_ token: Int) -> Bool
   static func discardKeyResponder(_ token: Int)
+  static func fieldBlurCause(_ fieldTag: Int) -> String
+  static func watchFieldBlurs(_ fieldTag: Int, _ watch: Bool)
   func setSwitcherCapture(_ active: Bool)
   func setDragEscapeCapture(_ active: Bool)
   static func takeHoverCounts() -> [String: [String: Int]]
@@ -255,6 +257,14 @@ extension FocusNative {
 
   static var discardKeyResponderFunction: AnyDefinition {
     AsyncFunction("discardKeyResponder") { (token: Int) in Self.discardKeyResponder(token) }.runOnQueue(.main)
+  }
+
+  static var fieldBlurCauseFunction: AnyDefinition {
+    Function("fieldBlurCause") { (fieldTag: Int) -> String in Self.fieldBlurCause(fieldTag) }
+  }
+
+  static var watchFieldBlursFunction: AnyDefinition {
+    Function("watchFieldBlurs") { (fieldTag: Int, watch: Bool) in Self.watchFieldBlurs(fieldTag, watch) }
   }
 
   static var takeHoverCountsFunction: AnyDefinition {
@@ -474,6 +484,7 @@ protocol AppNative {
   static func appIcons(_ size: Double) -> [[String: Any]]
   static func appIcon() -> String
   static func setAppIcon(_ id: String)
+  static func appIconOnBundle(_ promise: Promise)
   static func systemInfo() -> [String: Any]
   static func crashReports(_ since: Double) -> [[String: Any]]
   static func hardwareInfo() -> [String: Any]
@@ -538,6 +549,10 @@ extension AppNative {
 
   static var setAppIconFunction: AnyDefinition {
     AsyncFunction("setAppIcon") { (id: String) in Self.setAppIcon(id) }.runOnQueue(.main)
+  }
+
+  static var appIconOnBundleFunction: AnyDefinition {
+    AsyncFunction("appIconOnBundle") { (promise: Promise) in Self.appIconOnBundle(promise) }.runOnQueue(.main)
   }
 
   static var systemInfoFunction: AnyDefinition {
@@ -918,7 +933,7 @@ protocol SystemNative {
   static func launchAtLoginStatus() -> String
   static func setLaunchAtLogin(_ enabled: Bool) throws
   static func fileExists(_ path: String) -> Bool
-  static func openFile(_ path: String) -> Bool
+  static func openFile(_ path: String, _ promise: Promise)
   static func revealFile(_ path: String) -> Bool
   static func moveToTrash(_ path: String) -> Bool
   static func fileIcon(_ path: String, _ size: Double) -> String?
@@ -943,7 +958,7 @@ extension SystemNative {
   }
 
   static var launchAtLoginStatusFunction: AnyDefinition {
-    AsyncFunction("launchAtLoginStatus") { () -> String in Self.launchAtLoginStatus() }.runOnQueue(.main)
+    AsyncFunction("launchAtLoginStatus") { () -> String in Self.launchAtLoginStatus() }.runOnQueue(DispatchQueue.global(qos: .utility))
   }
 
   static var setLaunchAtLoginFunction: AnyDefinition {
@@ -955,7 +970,7 @@ extension SystemNative {
   }
 
   static var openFileFunction: AnyDefinition {
-    AsyncFunction("openFile") { (path: String) -> Bool in Self.openFile(path) }.runOnQueue(.main)
+    AsyncFunction("openFile") { (path: String, promise: Promise) in Self.openFile(path, promise) }.runOnQueue(.main)
   }
 
   static var revealFileFunction: AnyDefinition {
@@ -1753,6 +1768,7 @@ extension TelemetryLocalNative {
 protocol FieldGlowNative {
   static func show(_ id: String, _ timings: [Double])
   static func progress(_ id: String, _ progress: Double, _ still: Bool)
+  static func pulse(_ id: String, _ period: Double, _ low: Double)
   static func finish(_ id: String, _ still: Bool)
   static func reset(_ id: String)
 }
@@ -1766,6 +1782,10 @@ extension FieldGlowNative {
 
   static var progressFunction: AnyDefinition {
     Function("progress") { (id: String, progress: Double, still: Bool) in Self.progress(id, progress, still) }
+  }
+
+  static var pulseFunction: AnyDefinition {
+    Function("pulse") { (id: String, period: Double, low: Double) in Self.pulse(id, period, low) }
   }
 
   static var finishFunction: AnyDefinition {

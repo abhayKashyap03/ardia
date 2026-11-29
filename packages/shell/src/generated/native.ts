@@ -88,6 +88,8 @@ export type FocusNative = {
   saveKeyResponder(windowId: string): Promise<number>;
   restoreKeyResponder(token: number): Promise<boolean>;
   discardKeyResponder(token: number): Promise<void>;
+  fieldBlurCause?(fieldTag: number): "keyLoss" | "inWindow";
+  watchFieldBlurs?(fieldTag: number, watch: boolean): void;
   setSwitcherCapture(active: boolean): Promise<void>;
   setDragEscapeCapture(active: boolean): Promise<void>;
   takeHoverCounts?(): Record<string, Record<string, number>>;
@@ -154,6 +156,7 @@ export type AppNative = {
   appIcons(size: number): Promise<AppIcon[]>;
   appIcon(): Promise<string>;
   setAppIcon(id: string): Promise<void>;
+  appIconOnBundle(): Promise<string>;
   systemInfo(): SystemInfo;
   crashReports(since: number): Promise<CrashReport[]>;
   hardwareInfo(): Promise<HardwareInfo>;
@@ -489,6 +492,7 @@ export type TelemetryLocalNative = {
 export type FieldGlowNative = {
   show(id: string, timings: number[]): void;
   progress(id: string, progress: number, still: boolean): void;
+  pulse(id: string, period: number, low: number): void;
   finish(id: string, still: boolean): void;
   reset(id: string): void;
 };

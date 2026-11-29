@@ -1,6 +1,7 @@
 import { onConsentPeriodChange, stillValid, type ConsentToken } from "./choice";
 import { consentOrNow, countFor } from "./countFor";
 import { SOCKET_FAMILIES, type SocketFamily } from "../automation/socketCatalog";
+import { INPUT_ACTIONS, type InputAction } from "../automation/tabInputActions";
 
 const TOKEN_COMMAND_DOMAINS = ["accessibility", "ardia", "browser", "dom", "emulation", "fetch", "input", "network", "page", "runtime", "storage", "target", "other"] as const;
 type TokenCommandDomain = (typeof TOKEN_COMMAND_DOMAINS)[number];
@@ -13,6 +14,18 @@ export type DoorbellOutcome = (typeof DOORBELL_OUTCOMES)[number];
 
 const DEVTOOLS_ENDPOINT_OUTCOMES = ["given", "control_off", "unsupported", "server_off", "unreadable", "stale", "left"] as const;
 export type DevtoolsEndpointOutcome = (typeof DEVTOOLS_ENDPOINT_OUTCOMES)[number];
+
+const CONTROL_STOP_KINDS = ["policy", "listen", "deadline", "stopped", "other"] as const;
+export type ControlStopKind = (typeof CONTROL_STOP_KINDS)[number];
+const CONTROL_STOP_REASONS: readonly (readonly [ControlStopKind, RegExp])[] = [
+  ["policy", /turned off by your administrator/],
+  ["listen", /^Couldn't listen/],
+  ["deadline", /^The control server didn't start/],
+  ["stopped", /^The control server stopped/],
+];
+export const controlStopKind = (reason: string): ControlStopKind => CONTROL_STOP_REASONS.find(([, pattern]) => pattern.test(reason))?.[0] ?? "other";
+const CONTROL_RESTORE_CAUSES = ["launch", "approval"] as const;
+export type ControlRestoreCause = (typeof CONTROL_RESTORE_CAUSES)[number];
 
 const ENGINE_CLI_TOTALS = {
   sessionsOpened: "sessions_opened",
@@ -49,9 +62,11 @@ type EngineCliTotals = Partial<Record<EngineCliTotalKey, number>>;
 const NONE = {
   cli_pill_shows: 0,
   cli_pill_compact_shows: 0,
+  cli_pill_dismissals: 0,
   cli_auto_installs: 0,
   cli_auto_install_failures: 0,
   cli_auto_enables: 0,
+  cli_control_restored: 0,
   cli_upgrades: 0,
   cli_upgrade_failures: 0,
   cli_settings_installs: 0,
@@ -73,6 +88,8 @@ const NONE = {
   ...(Object.fromEntries(ENGINE_CLI_FIELDS.map((field) => [`cli_engine_${field}`, 0])) as Record<`cli_engine_${EngineCliField}`, number>),
   ...(Object.fromEntries(DOORBELL_OUTCOMES.map((outcome) => [`cli_socket_doorbell_${outcome}`, 0])) as Record<`cli_socket_doorbell_${DoorbellOutcome}`, number>),
   ...(Object.fromEntries(DEVTOOLS_ENDPOINT_OUTCOMES.map((outcome) => [`cli_socket_devtools_endpoint_${outcome}`, 0])) as Record<`cli_socket_devtools_endpoint_${DevtoolsEndpointOutcome}`, number>),
+  ...(Object.fromEntries(CONTROL_STOP_KINDS.map((kind) => [`cli_control_self_stop_${kind}`, 0])) as Record<`cli_control_self_stop_${ControlStopKind}`, number>),
+  ...(Object.fromEntries(CONTROL_RESTORE_CAUSES.map((cause) => [`cli_control_restore_tries_${cause}`, 0])) as Record<`cli_control_restore_tries_${ControlRestoreCause}`, number>),
   cli_devtools_traces: 0,
   cli_devtools_trace_failures: 0,
   cli_devtools_trace_analysis_ms: 0,
@@ -88,6 +105,13 @@ const NONE = {
   cli_files_uploads_answered: 0,
   cli_files_downloads_placed: 0,
   cli_files_arm_failures: 0,
+  cli_tab_diagnostics_reads: 0,
+  cli_tab_diagnostics_gaps: 0,
+  cli_tab_diagnostics_refusals: 0,
+  cli_tab_input_refusals: 0,
+  cli_tab_input_unacked: 0,
+  cli_tab_tools_engine_missing: 0,
+  ...(Object.fromEntries(INPUT_ACTIONS.map((action) => [`cli_tab_input_${action}`, 0])) as Record<`cli_tab_input_${InputAction}`, number>),
   ...(Object.fromEntries(SOCKET_FAMILIES.map((family) => [`cli_socket_calls_${family}`, 0])) as Record<`cli_socket_calls_${SocketFamily}`, number>),
   ...(Object.fromEntries(TOKEN_COMMAND_DOMAINS.map((domain) => [`cli_cdp_commands_${domain}`, 0])) as Record<`cli_cdp_commands_${TokenCommandDomain}`, number>),
 };
@@ -107,6 +131,7 @@ export function noteCliPillShown(compact: boolean) {
   counts.cli_pill_shows++;
   if (compact) counts.cli_pill_compact_shows++;
 }
+export const noteCliPillDismissed = (consent?: ConsentToken | null) => countFor(consentOrNow(consent), () => void counts.cli_pill_dismissals++);
 export function noteSocketCall(family: SocketFamily, failed: boolean, consent?: ConsentToken | null) {
   const field = `cli_socket_calls_${family}` as const;
   countFor(consentOrNow(consent), () => void counts[field]++);
@@ -129,7 +154,31 @@ export function noteFileArm(kind: FileArmCount, amount = 1, consent?: ConsentTok
   const add = Math.max(0, Math.round(amount));
   if (add) countFor(consentOrNow(consent), () => void (counts[`cli_files_${kind}`] += add));
 }
+export type TabToolOutcome = "done" | "refused" | "missing";
+export function noteTabDiagnostics(outcome: TabToolOutcome, gap: boolean, consent?: ConsentToken | null) {
+  countFor(consentOrNow(consent), () => {
+    if (outcome === "done") counts.cli_tab_diagnostics_reads++;
+    else if (outcome === "refused") counts.cli_tab_diagnostics_refusals++;
+    else counts.cli_tab_tools_engine_missing++;
+    if (gap) counts.cli_tab_diagnostics_gaps++;
+  });
+}
+export function noteTabInput(action: InputAction, outcome: TabToolOutcome, acked: boolean, consent?: ConsentToken | null) {
+  countFor(consentOrNow(consent), () => {
+    if (outcome === "refused") counts.cli_tab_input_refusals++;
+    else if (outcome === "missing") counts.cli_tab_tools_engine_missing++;
+    else {
+      counts[`cli_tab_input_${action}`]++;
+      if (!acked) counts.cli_tab_input_unacked++;
+    }
+  });
+}
 export const noteCliAutoEnabled = () => void counts.cli_auto_enables++;
+export const noteControlSelfStop = (reason: string, consent?: ConsentToken | null) =>
+  countFor(consentOrNow(consent), () => void counts[`cli_control_self_stop_${controlStopKind(reason)}`]++);
+export const noteControlRestoreTry = (cause: ControlRestoreCause, consent?: ConsentToken | null) =>
+  countFor(consentOrNow(consent), () => void counts[`cli_control_restore_tries_${cause}`]++);
+export const noteControlRestored = (consent?: ConsentToken | null) => countFor(consentOrNow(consent), () => void counts.cli_control_restored++);
 
 let windowlessBaselineStale = false;
 let tokenCommandsBaselineStale = false;

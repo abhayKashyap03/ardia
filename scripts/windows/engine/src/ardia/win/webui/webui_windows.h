@@ -30,6 +30,14 @@ namespace content {
 class WebContents;
 }
 
+namespace ui {
+class Accelerator;
+}
+
+namespace views {
+class FocusManager;
+}
+
 namespace ardia_win::webui {
 
 class ShellHostView;
@@ -75,6 +83,8 @@ class WindowRegistry : public BrowserCollectionObserver {
   bool PresentCompanion(const BrowserWindowInterface* browser, bool activate);
   int WindowTabCount(const BrowserWindowInterface* browser) const;
   bool ShellPassesPoint(gfx::NativeView child, const gfx::Point& location) const;
+  bool DispatchReservedShortcut(const views::FocusManager* focus,
+                                const ui::Accelerator& accelerator) const;
 
   bool PreTranslate(const MSG& msg);
   void Relaunched(base::ListValue urls);
@@ -119,6 +129,7 @@ class WindowRegistry : public BrowserCollectionObserver {
                         int tries);
   void NotifyWindowClosed(ShellHostView* closed);
   int NextPrivateOrdinal() const;
+  ShellHostView* FindOpenUrlsRecipient() const;
 
   bool started_ = false;
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
@@ -128,10 +139,12 @@ class WindowRegistry : public BrowserCollectionObserver {
   std::map<int, int> companion_owners_;
   std::vector<int> activation_order_;
   base::ListValue pending_urls_;
+  bool pending_bare_relaunch_ = false;
   std::set<int> hidden_private_handovers_;
   bool opening_window_ = false;
   std::optional<webui_window::Placement> saved_placement_;
   bool placement_loaded_ = false;
+  bool placement_loading_ = false;
   int next_window_ = 1;
   base::WeakPtrFactory<WindowRegistry> weak_factory_{this};
 };
